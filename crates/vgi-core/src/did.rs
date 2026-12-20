@@ -14,14 +14,21 @@ pub const ED25519_MULTICODEC_PREFIX: [u8; 2] = [0xED, 0x01];
 /// point.
 pub const P256_MULTICODEC_PREFIX: [u8; 2] = [0x80, 0x24];
 
+/// Multicodec prefix for an ML-DSA-44 public key in `publicKeyMultibase`
+/// (`mldsa-44-pub`, `0x1210` as a varint), carried as the 1312-byte FIPS 204
+/// encoding.
+pub const ML_DSA_44_MULTICODEC_PREFIX: [u8; 2] = [0x90, 0x24];
+
 /// A signing key a DID document publishes, in the encoding the multicodec
 /// names. Compared byte for byte against the key a signature embeds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PublishedKey {
     /// An Ed25519 public key.
     Ed25519([u8; 32]),
     /// A P-256 public key as a compressed SEC1 point.
     P256([u8; 33]),
+    /// An ML-DSA-44 public key in its FIPS 204 encoding.
+    MlDsa44(Box<[u8; 1312]>),
 }
 
 impl PublishedKey {
@@ -31,6 +38,7 @@ impl PublishedKey {
         match self {
             Self::Ed25519(key) => key,
             Self::P256(key) => key,
+            Self::MlDsa44(key) => &key[..],
         }
     }
 }
@@ -49,14 +57,15 @@ pub fn ed25519_signing_keys_from_doc(doc: &Value) -> Vec<[u8; 32]> {
         .into_iter()
         .filter_map(|key| match key {
             PublishedKey::Ed25519(key) => Some(key),
-            PublishedKey::P256(_) => None,
+            PublishedKey::P256(_) | PublishedKey::MlDsa44(_) => None,
         })
         .collect()
 }
 
 /// Extract the public keys a DID document authorizes for signing: the methods
 /// its `assertionMethod` relationship lists (`publicKeyMultibase`, multicodec
-/// `0xED01` for Ed25519 or `0x1200` for compressed P-256).
+/// `0xED01` for Ed25519, `0x1200` for compressed P-256 or `0x1210` for
+/// ML-DSA-44).
 ///
 /// A commit signature is an assertion made as the DID, so a key the document
 /// merely *contains* is not enough: a key agreement, recovery or custodian key
@@ -87,6 +96,11 @@ pub fn signing_keys_from_doc(doc: &Value) -> Vec<PublishedKey> {
         let (_base, bytes) = multibase::decode(encoded).ok()?;
         if let Some(raw) = bytes.strip_prefix(&ED25519_MULTICODEC_PREFIX) {
             return <[u8; 32]>::try_from(raw).ok().map(PublishedKey::Ed25519);
+        }
+        if let Some(raw) = bytes.strip_prefix(&ML_DSA_44_MULTICODEC_PREFIX) {
+            return <[u8; 1312]>::try_from(raw)
+                .ok()
+                .map(|key| PublishedKey::MlDsa44(Box::new(key)));
         }
         let raw = bytes.strip_prefix(&P256_MULTICODEC_PREFIX)?;
         let point = <[u8; 33]>::try_from(raw).ok()?;
@@ -261,6 +275,35 @@ mod tests {
             vec![PublishedKey::Ed25519(ed25519), PublishedKey::P256(p256)]
         );
         assert_eq!(ed25519_signing_keys_from_doc(&doc), vec![ed25519]);
+    }
+
+    #[test]
+    fn ml_dsa_44_keys_are_extracted_alongside_ed25519() {
+        let (ed25519, ed25519_key) = encoded(1);
+        let ml_dsa = |fill: u8| {
+            let public = [fill; 1312];
+            let mut multicodec = ML_DSA_44_MULTICODEC_PREFIX.to_vec();
+            multicodec.extend_from_slice(&public);
+            (
+                public,
+                multibase::encode(multibase::Base::Base58Btc, &multicodec),
+            )
+        };
+        let (own, own_key) = ml_dsa(0x5A);
+        let (_, foreign_key) = ml_dsa(0x5B);
+        let doc = json!({
+            "id": DID,
+            "assertionMethod": [
+                { "id": "#key-0", "type": "Multikey", "controller": DID, "publicKeyMultibase": ed25519_key },
+                { "id": "#key-1", "type": "Multikey", "controller": DID, "publicKeyMultibase": own_key },
+                { "id": "#key-2", "type": "Multikey", "controller": "did:example:someone-else", "publicKeyMultibase": foreign_key }
+            ]
+        });
+        let keys = signing_keys_from_doc(&doc);
+        assert_eq!(
+            keys.iter().map(PublishedKey::as_bytes).collect::<Vec<_>>(),
+            vec![&ed25519[..], &own[..]]
+        );
     }
 
     #[test]

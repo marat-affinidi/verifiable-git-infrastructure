@@ -951,8 +951,8 @@ pub fn check_commit_signature(
         Ok(sig) => sig,
         Err(e) => return SignatureCheck::Malformed(format!("sshsig did not parse: {e}")),
     };
-    let key = match signing_key(&sig) {
-        Ok(key) => key,
+    let keys = match signing_keys(&sig) {
+        Ok(keys) => keys,
         Err(detail) => return SignatureCheck::Malformed(detail),
     };
 
@@ -977,10 +977,16 @@ pub fn check_commit_signature(
             error,
         };
     };
-    if !published.contains(&key) {
+    if let Some(missing) = keys.iter().find(|key| !published.contains(key)) {
+        let bytes = missing.as_bytes();
         return SignatureCheck::UnknownKey {
             did: claimed,
-            fingerprint: hex::encode(key.as_bytes()),
+            // A post-quantum key is too long to print whole.
+            fingerprint: if bytes.len() <= 33 {
+                hex::encode(bytes)
+            } else {
+                format!("{}…", hex::encode(&bytes[..16]))
+            },
         };
     }
     let public_key = ssh_key::PublicKey::from(sig.public_key().clone());
@@ -1007,8 +1013,9 @@ const FIDO_USER_PRESENT: u8 = 0x01;
 /// as a software key or as a FIDO security key (`sk-`). A FIDO signature must
 /// carry the user-presence flag — OpenSSH's own default, so a key that signs
 /// without a touch cannot sign as its DID — and its key must be enrolled under
-/// the `ssh:` application.
-fn signing_key(sig: &SshSig) -> Result<PublishedKey, String> {
+/// the `ssh:` application. The hybrid `ssh-mldsa44-ed25519` is accepted too,
+/// as one key per half.
+fn signing_keys(sig: &SshSig) -> Result<Vec<PublishedKey>, String> {
     let p256 = |key: &EcdsaPublicKey| match key {
         EcdsaPublicKey::NistP256(point) => <[u8; 33]>::try_from(point.compress().as_bytes())
             .map(PublishedKey::P256)
@@ -1019,8 +1026,14 @@ fn signing_key(sig: &SshSig) -> Result<PublishedKey, String> {
         )),
     };
     let (key, application) = match sig.public_key() {
-        KeyData::Ed25519(key) => return Ok(PublishedKey::Ed25519(key.0)),
-        KeyData::Ecdsa(key) => return p256(key),
+        KeyData::Ed25519(key) => return Ok(vec![PublishedKey::Ed25519(key.0)]),
+        KeyData::Ecdsa(key) => return p256(key).map(|key| vec![key]),
+        KeyData::MlDsa44Ed25519(key) => {
+            return Ok(vec![
+                PublishedKey::MlDsa44(Box::new(key.mldsa().0)),
+                PublishedKey::Ed25519(key.ed25519().0),
+            ]);
+        }
         KeyData::SkEd25519(sk) => (PublishedKey::Ed25519(sk.public_key().0), sk.application()),
         KeyData::SkEcdsaSha2NistP256(sk) => (
             p256(&EcdsaPublicKey::NistP256(*sk.ec_point()))?,
@@ -1049,7 +1062,7 @@ fn signing_key(sig: &SshSig) -> Result<PublishedKey, String> {
     if flags & FIDO_USER_PRESENT == 0 {
         return Err("FIDO signature was made without user presence (no touch)".to_string());
     }
-    Ok(key)
+    Ok(vec![key])
 }
 
 /// Load the exempt keyring named by the args, resolving relative to the repo.
@@ -1191,8 +1204,7 @@ pub async fn resolve_signer_keys(
                     // unknown key rather than as this, the actual cause.
                     signers.unresolved.insert(
                         did.clone(),
-                        "DID document lists no Ed25519 or P-256 key under assertionMethod"
-                            .to_string(),
+                        "DID document lists no supported key under assertionMethod".to_string(),
                     );
                 } else {
                     signers.keys.insert(did.clone(), published);
@@ -1581,6 +1593,7 @@ mod tests {
 
     use super::*;
     use ed25519_dalek::SigningKey;
+    use ssh_key::private::MlDsa44Ed25519Keypair;
     use std::sync::Arc;
     use trql_client::ServiceCapabilities;
     use vgi_core::create_ssh_signature;
@@ -1714,9 +1727,54 @@ mod tests {
         signature
     }
 
+    const HYBRID_SEED: u8 = 11;
+
+    fn hybrid_key(seed: u8) -> MlDsa44Ed25519Keypair {
+        MlDsa44Ed25519Keypair::from_seed(&[seed; 64]).unwrap()
+    }
+
+    /// A key as the VTA renders it in a Multikey method.
+    fn multikey(prefix: [u8; 2], key: &[u8]) -> String {
+        let mut bytes = prefix.to_vec();
+        bytes.extend_from_slice(key);
+        multibase::encode(multibase::Base::Base58Btc, &bytes)
+    }
+
+    /// The halves of a hybrid key, post-quantum first, each as its own Multikey.
+    fn hybrid_multikeys(key: &MlDsa44Ed25519Keypair) -> [String; 2] {
+        [
+            multikey(
+                vgi_core::ML_DSA_44_MULTICODEC_PREFIX,
+                key.public().mldsa().as_slice(),
+            ),
+            multikey(
+                vgi_core::ED25519_MULTICODEC_PREFIX,
+                key.public().ed25519().as_ref(),
+            ),
+        ]
+    }
+
+    /// The signing keys of a `SIGNER` document asserting with `multikeys`.
+    fn published_multikeys(multikeys: &[String]) -> Vec<PublishedKey> {
+        let methods: Vec<_> = multikeys
+            .iter()
+            .enumerate()
+            .map(|(at, key)| {
+                serde_json::json!({
+                    "id": format!("{SIGNER}#key-{at}"),
+                    "type": "Multikey",
+                    "controller": SIGNER,
+                    "publicKeyMultibase": key,
+                })
+            })
+            .collect();
+        signing_keys_from_doc(&serde_json::json!({ "id": SIGNER, "assertionMethod": methods }))
+    }
+
     enum TestKey {
         Ed25519,
         P256,
+        MlDsa44Ed25519,
         SkEd25519 {
             application: &'static str,
             flags: u8,
@@ -1728,8 +1786,8 @@ mod tests {
     }
 
     /// Sign `payload` as git would with an OpenSSH key of `kind`, returning
-    /// the signed commit and the key as the signer's DID publishes it.
-    fn sign_commit_as(payload: &str, kind: &TestKey) -> (String, PublishedKey) {
+    /// the signed commit and the keys the signer's DID publishes for it.
+    fn sign_commit_as(payload: &str, kind: &TestKey) -> (String, Vec<PublishedKey>) {
         use p256::ecdsa::signature::Signer as _;
         use ssh_key::public::{Ed25519PublicKey, SkEcdsaSha2NistP256, SkEd25519};
         use ssh_key::{Algorithm, HashAlg, Signature};
@@ -1740,14 +1798,22 @@ mod tests {
         let p256 = p256_key();
         let (key_data, signature, published) = match *kind {
             TestKey::Ed25519 => {
-                return (sign_commit(payload, &ed25519), ed25519_public.into());
+                return (sign_commit(payload, &ed25519), vec![ed25519_public.into()]);
+            }
+            TestKey::MlDsa44Ed25519 => {
+                let key = hybrid_key(HYBRID_SEED);
+                (
+                    KeyData::MlDsa44Ed25519(key.public().clone()),
+                    key.sign(&message),
+                    published_multikeys(&hybrid_multikeys(&key)),
+                )
             }
             TestKey::P256 => {
                 let sig: p256::ecdsa::Signature = p256.sign(&message);
                 (
                     KeyData::Ecdsa(p256_key_data(&p256)),
                     Signature::try_from(sig).unwrap(),
-                    p256_published(&p256),
+                    vec![p256_published(&p256)],
                 )
             }
             TestKey::SkEd25519 { application, flags } => {
@@ -1763,7 +1829,7 @@ mod tests {
                         fido_trailer(sig.to_bytes().to_vec(), flags),
                     )
                     .unwrap(),
-                    ed25519_public.into(),
+                    vec![ed25519_public.into()],
                 )
             }
             TestKey::SkP256 { application, flags } => {
@@ -1779,7 +1845,7 @@ mod tests {
                         fido_trailer(Signature::try_from(sig).unwrap().as_bytes().to_vec(), flags),
                     )
                     .unwrap(),
-                    p256_published(&p256),
+                    vec![p256_published(&p256)],
                 )
             }
         };
@@ -1795,6 +1861,7 @@ mod tests {
         for kind in [
             TestKey::Ed25519,
             TestKey::P256,
+            TestKey::MlDsa44Ed25519,
             TestKey::SkEd25519 {
                 application: "ssh:",
                 flags: FIDO_UP,
@@ -1805,7 +1872,7 @@ mod tests {
             },
         ] {
             let (commit, published) = sign_commit_as(&unsigned_commit(), &kind);
-            let signers = ResolvedSigners::from_keys([(SIGNER, vec![published])]);
+            let signers = ResolvedSigners::from_keys([(SIGNER, published)]);
             assert_eq!(
                 check_commit_signature(commit.as_bytes(), &signers, None),
                 SignatureCheck::Valid {
@@ -1830,7 +1897,7 @@ mod tests {
             },
         ] {
             let (commit, published) = sign_commit_as(&unsigned_commit(), &kind);
-            let signers = ResolvedSigners::from_keys([(SIGNER, vec![published])]);
+            let signers = ResolvedSigners::from_keys([(SIGNER, published)]);
             match check_commit_signature(commit.as_bytes(), &signers, None) {
                 SignatureCheck::Malformed(detail) => {
                     assert!(detail.contains("user presence"), "{detail}");
@@ -1849,7 +1916,7 @@ mod tests {
                 flags: FIDO_UP,
             },
         );
-        let signers = ResolvedSigners::from_keys([(SIGNER, vec![published])]);
+        let signers = ResolvedSigners::from_keys([(SIGNER, published)]);
         match check_commit_signature(commit.as_bytes(), &signers, None) {
             SignatureCheck::Malformed(detail) => {
                 assert!(detail.contains("application"), "{detail}");
@@ -1878,13 +1945,41 @@ mod tests {
             },
         );
         let tampered = commit.replace("a message", "another message");
-        let signers = ResolvedSigners::from_keys([(SIGNER, vec![published])]);
+        let signers = ResolvedSigners::from_keys([(SIGNER, published)]);
         assert_eq!(
             check_commit_signature(tampered.as_bytes(), &signers, None),
             SignatureCheck::BadSignature {
                 signer_did: SIGNER.to_string()
             }
         );
+    }
+
+    #[test]
+    fn a_hybrid_signature_needs_every_half_published_by_the_signer() {
+        let (commit, published) = sign_commit_as(&unsigned_commit(), &TestKey::MlDsa44Ed25519);
+        let check = |published: Vec<PublishedKey>| {
+            let signers = ResolvedSigners::from_keys([(SIGNER, published)]);
+            check_commit_signature(commit.as_bytes(), &signers, None)
+        };
+        assert_eq!(
+            check(published),
+            SignatureCheck::Valid {
+                signer_did: SIGNER.to_string()
+            }
+        );
+
+        let [post_quantum, classical] = hybrid_multikeys(&hybrid_key(HYBRID_SEED));
+        let [other_post_quantum, other_classical] = hybrid_multikeys(&hybrid_key(HYBRID_SEED + 1));
+        for one_half_foreign in [
+            [other_post_quantum, classical],
+            [post_quantum, other_classical],
+        ] {
+            let refusal = check(published_multikeys(&one_half_foreign));
+            assert!(
+                matches!(refusal, SignatureCheck::UnknownKey { .. }),
+                "expected UnknownKey, got {refusal:?}"
+            );
+        }
     }
 
     fn sign_commit(payload: &str, key: &SigningKey) -> String {
