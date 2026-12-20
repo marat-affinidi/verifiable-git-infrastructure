@@ -36,13 +36,12 @@ ignore = [
     # no fixed release.
     #
     # 0.5 reaches the workspace only through elliptic-curve 0.13 under `pgp`
-    # 0.21 and `ssh-key` 0.6, both in verify-trust, which uses them to
-    # *verify* signatures with public keys (the exempt PGP keyring, P-256
-    # sshsig). A timing leak over public inputs reveals nothing secret; no
+    # 0.21, in verify-trust, which uses it to *verify* signatures with public
+    # keys (the exempt PGP keyring). A timing leak over public inputs reveals
+    # nothing secret; no
     # crate here holds a NIST-curve, secp256k1 or Ed448 private key outside
     # tests. Re-evaluate if any crate here signs or does ECDH with those
-    # curves, and drop this when `pgp` and `ssh-key` move to elliptic-curve
-    # 0.14 (ssh-key 0.7 is still a release candidate).
+    # curves, and drop this when `pgp` moves to elliptic-curve 0.14.
     "RUSTSEC-2026-0387",
     # RUSTSEC-2026-0543, `chrono` unmaintained (chronotope/chrono#1768).
     # Status only: no vulnerability is reported, every version is affected
