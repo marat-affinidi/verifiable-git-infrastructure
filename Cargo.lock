@@ -2322,6 +2322,7 @@ dependencies = [
  "serde_json",
  "serial_test",
  "sha2 0.11.3",
+ "ssh-key",
  "sysinfo",
  "tempfile",
  "tokio",
@@ -7276,6 +7277,7 @@ dependencies = [
  "proptest",
  "serde_json",
  "sha2 0.11.3",
+ "ssh-key",
  "tempfile",
 ]
 

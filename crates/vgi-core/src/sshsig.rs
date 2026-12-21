@@ -1,4 +1,4 @@
-//! PROTOCOL.sshsig encoding for Ed25519 keys.
+//! PROTOCOL.sshsig encoding for Ed25519 and `ssh-mldsa44-ed25519` keys.
 //!
 //! The signer produces armored SSH signatures with [`create_ssh_signature`];
 //! the verifier decodes them with the `ssh-key` crate. Keeping the encoder
@@ -83,6 +83,62 @@ pub fn assemble_ssh_signature(
         )
     })?;
     Ok(armor_ssh_signature(verifying_key, namespace, &sig))
+}
+
+/// [`assemble_ssh_signature`] for the `ssh-mldsa44-ed25519` hybrid: the two
+/// halves come from separate remote calls, and each is verified against its
+/// key before anything is armored.
+pub fn assemble_hybrid_ssh_signature(
+    mldsa_public_key: &[u8; 1312],
+    verifying_key: &ed25519_dalek::VerifyingKey,
+    namespace: &str,
+    message: &[u8],
+    mldsa_signature: &[u8],
+    ed25519_signature: &[u8],
+) -> Result<String> {
+    use ssh_key::{Algorithm, HashAlg, LineEnding, PublicKey, Signature, SshSig};
+
+    let not_hybrid = |e: ssh_key::Error| {
+        anyhow::anyhow!("remote signature is not an ssh-mldsa44-ed25519 signature: {e}")
+    };
+    let key = hybrid_key_data(mldsa_public_key, verifying_key.as_bytes());
+    let signature = Signature::new(
+        Algorithm::MlDsa44Ed25519,
+        [mldsa_signature, ed25519_signature].concat(),
+    )
+    .map_err(not_hybrid)?;
+    let sig =
+        SshSig::new(key.clone(), namespace, HashAlg::Sha512, signature).map_err(not_hybrid)?;
+    PublicKey::from(key)
+        .verify(namespace, message, &sig)
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "remote signature does not verify as an SSHSIG signature by these keys in \
+                 namespace {namespace:?}"
+            )
+        })?;
+    Ok(sig.to_pem(LineEnding::LF)?)
+}
+
+/// The two keys as an SSH public key string (`ssh-mldsa44-ed25519 AAAA...`).
+pub fn hybrid_ssh_public_key_string(
+    mldsa_public_key: &[u8; 1312],
+    ed25519_public_key: &[u8; 32],
+) -> String {
+    ssh_key::PublicKey::from(hybrid_key_data(mldsa_public_key, ed25519_public_key))
+        .to_openssh()
+        .expect("encoding to a String cannot fail")
+}
+
+fn hybrid_key_data(
+    mldsa_public_key: &[u8; 1312],
+    ed25519_public_key: &[u8; 32],
+) -> ssh_key::public::KeyData {
+    let bytes = [&mldsa_public_key[..], ed25519_public_key].concat();
+    ssh_key::public::KeyData::MlDsa44Ed25519(
+        ssh_key::public::MlDsa44Ed25519PublicKey::new(bytes)
+            .expect("the array types fix the length"),
+    )
 }
 
 /// Wrap a signature over [`sshsig_signed_data`] in the SSHSIG blob and its
@@ -207,6 +263,52 @@ mod tests {
             );
         }
         assert!(assemble_ssh_signature(&verifying_key, "git", message, &[0u8; 12]).is_err());
+    }
+
+    /// The two halves of a hybrid signature, made by whoever holds each key,
+    /// armor to an SSHSIG `ssh-key` verifies; a half that does not verify
+    /// under its own key is refused before anything is armored.
+    #[test]
+    fn two_remote_halves_assemble_to_a_verifiable_hybrid_signature() {
+        use ed25519_dalek::Signer;
+        use ssh_key::private::MlDsa44Ed25519Keypair;
+        use ssh_key::public::KeyData;
+
+        let keypair = MlDsa44Ed25519Keypair::from_seed(&[11u8; 64]).unwrap();
+        let mldsa_public = keypair.public().mldsa().0;
+        let verifying_key =
+            ed25519_dalek::VerifyingKey::from_bytes(&keypair.public().ed25519().0).unwrap();
+        let message = b"tree 4b825dc6\nauthor A <a@x> 1 +0000\n\nmsg\n";
+        let signed_data = sshsig_signed_data("git", &sshsig_message_hash(message));
+
+        let whole = keypair.sign(&signed_data);
+        let (mldsa_half, ed25519_half) = whole.as_bytes().split_at(2420);
+        let assemble = |mldsa: &[u8], ed25519: &[u8]| {
+            assemble_hybrid_ssh_signature(
+                &mldsa_public,
+                &verifying_key,
+                "git",
+                message,
+                mldsa,
+                ed25519,
+            )
+        };
+
+        let armored = assemble(mldsa_half, ed25519_half).unwrap();
+        let sig = ssh_key::SshSig::from_pem(&armored).unwrap();
+        ssh_key::PublicKey::new(KeyData::MlDsa44Ed25519(keypair.public().clone()), "")
+            .verify("git", message, &sig)
+            .unwrap();
+
+        // Signed over the SSHSIG data itself, not the composite message.
+        let ed25519_over_m =
+            ed25519_dalek::SigningKey::from(keypair.private().ed25519()).sign(&signed_data);
+        assert!(assemble(mldsa_half, &ed25519_over_m.to_bytes()).is_err());
+
+        let other = MlDsa44Ed25519Keypair::from_seed(&[12u8; 64])
+            .unwrap()
+            .sign(&signed_data);
+        assert!(assemble(&other.as_bytes()[..2420], ed25519_half).is_err());
     }
 
     #[test]

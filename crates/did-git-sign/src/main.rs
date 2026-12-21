@@ -612,6 +612,7 @@ async fn cmd_init(
             mediator_did: mediator_did.clone(),
             user_name,
             verifying_key: verifying_key.as_bytes(),
+            mldsa_key: None,
         };
 
         if add_beside_default {
@@ -1333,6 +1334,7 @@ async fn cmd_verify() -> Result<()> {
     let signature = sign::sign_with_vta(
         &client,
         creds.key_ref(),
+        creds.mldsa_key_ref(),
         vgi_core::GIT_SSHSIG_NAMESPACE,
         test_data,
         mode,
@@ -1737,10 +1739,21 @@ async fn cmd_health(
                     );
                     println!();
                     println!("Allowed Signers Entry:");
-                    println!(
-                        "  {}",
-                        init::allowed_signers_entry(&cfg, verifying_key.as_bytes())
-                    );
+                    let mldsa_public_key = match creds.mldsa_key_ref() {
+                        Some(key) => vta::mldsa_public_key(&client, key).await.map(Some),
+                        None => Ok(None),
+                    };
+                    match mldsa_public_key {
+                        Ok(mldsa_public_key) => println!(
+                            "  {}",
+                            init::allowed_signers_entry(
+                                &cfg,
+                                verifying_key.as_bytes(),
+                                mldsa_public_key.as_deref()
+                            )
+                        ),
+                        Err(e) => println!("  FAILED ({e})"),
+                    }
 
                     // Verify the local did.jsonl publishes this key (if provided).
                     if let Some(path) = did_jsonl {

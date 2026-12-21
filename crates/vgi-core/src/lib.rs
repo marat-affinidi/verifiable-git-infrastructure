@@ -37,6 +37,6 @@ pub use resource::{
 };
 pub use services::{messaging_mediator, registry_referral};
 pub use sshsig::{
-    GIT_SSHSIG_NAMESPACE, assemble_ssh_signature, create_ssh_signature, sshsig_message_hash,
-    sshsig_signed_data,
+    GIT_SSHSIG_NAMESPACE, assemble_hybrid_ssh_signature, assemble_ssh_signature,
+    create_ssh_signature, hybrid_ssh_public_key_string, sshsig_message_hash, sshsig_signed_data,
 };

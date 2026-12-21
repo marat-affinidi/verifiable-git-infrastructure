@@ -41,6 +41,24 @@ impl PublishedKey {
             Self::MlDsa44(key) => &key[..],
         }
     }
+
+    /// Decode a `publicKeyMultibase` multikey; `None` for any other codec or
+    /// a key of the wrong length.
+    #[must_use]
+    pub fn from_multibase(encoded: &str) -> Option<Self> {
+        let (_base, bytes) = multibase::decode(encoded).ok()?;
+        if let Some(raw) = bytes.strip_prefix(&ED25519_MULTICODEC_PREFIX) {
+            return <[u8; 32]>::try_from(raw).ok().map(PublishedKey::Ed25519);
+        }
+        if let Some(raw) = bytes.strip_prefix(&ML_DSA_44_MULTICODEC_PREFIX) {
+            return <[u8; 1312]>::try_from(raw)
+                .ok()
+                .map(|key| PublishedKey::MlDsa44(Box::new(key)));
+        }
+        let raw = bytes.strip_prefix(&P256_MULTICODEC_PREFIX)?;
+        let point = <[u8; 33]>::try_from(raw).ok()?;
+        matches!(point[0], 0x02 | 0x03).then_some(PublishedKey::P256(point))
+    }
 }
 
 impl From<[u8; 32]> for PublishedKey {
@@ -92,19 +110,7 @@ pub fn signing_keys_from_doc(doc: &Value) -> Vec<PublishedKey> {
         {
             return None;
         }
-        let encoded = method.get("publicKeyMultibase")?.as_str()?;
-        let (_base, bytes) = multibase::decode(encoded).ok()?;
-        if let Some(raw) = bytes.strip_prefix(&ED25519_MULTICODEC_PREFIX) {
-            return <[u8; 32]>::try_from(raw).ok().map(PublishedKey::Ed25519);
-        }
-        if let Some(raw) = bytes.strip_prefix(&ML_DSA_44_MULTICODEC_PREFIX) {
-            return <[u8; 1312]>::try_from(raw)
-                .ok()
-                .map(|key| PublishedKey::MlDsa44(Box::new(key)));
-        }
-        let raw = bytes.strip_prefix(&P256_MULTICODEC_PREFIX)?;
-        let point = <[u8; 33]>::try_from(raw).ok()?;
-        matches!(point[0], 0x02 | 0x03).then_some(PublishedKey::P256(point))
+        PublishedKey::from_multibase(method.get("publicKeyMultibase")?.as_str()?)
     };
     let methods: Vec<(String, &Value)> = doc
         .get("verificationMethod")
