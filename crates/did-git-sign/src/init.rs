@@ -46,6 +46,9 @@ pub struct InstallArgs<'a> {
     pub user_name: Option<String>,
     /// Persona signing key public bytes (Ed25519, 32 bytes).
     pub verifying_key: &'a [u8; 32],
+    /// The persona's ML-DSA-44 key, when it signs with the hybrid: its VTA
+    /// key id (same namespace as `vta_key_id`) and public bytes.
+    pub mldsa_key: Option<(String, &'a [u8; 1312])>,
 }
 
 /// Output of [`install`]. Mostly informational — used for the post-install
@@ -83,6 +86,8 @@ pub fn install(args: InstallArgs<'_>) -> Result<InstallResult> {
         user_name: args.user_name,
     };
 
+    let (mldsa_key_id, mldsa_public_key) = args.mldsa_key.unzip();
+    refuse_downgrade(&args.did_key_id, mldsa_key_id.is_some())?;
     let vta_creds = VtaCredentials {
         vta_url: args.vta_url,
         vta_did: args.vta_did,
@@ -90,6 +95,7 @@ pub fn install(args: InstallArgs<'_>) -> Result<InstallResult> {
         private_key_multibase: args.credential_private_key_mb,
         key_id: args.vta_key_id,
         key_owner: args.vta_key_owner,
+        mldsa_key_id,
         mediator_did: args.mediator_did,
     };
 
@@ -101,7 +107,11 @@ pub fn install(args: InstallArgs<'_>) -> Result<InstallResult> {
     let config_path = SigningConfig::default_global_path()?;
     cfg.save(&config_path)?;
     config::store_vta_credentials(&args.did_key_id, &vta_creds)?;
-    append_allowed_signer(&allowed_signers_entry(&cfg, args.verifying_key))?;
+    append_allowed_signer(&allowed_signers_entry(
+        &cfg,
+        args.verifying_key,
+        mldsa_public_key,
+    ))?;
     install_hooks()?;
 
     Ok(InstallResult {
@@ -110,6 +120,18 @@ pub fn install(args: InstallArgs<'_>) -> Result<InstallResult> {
         overridden_global_signing_key: None,
         global_committer_email: None,
     })
+}
+
+/// A profile that signs with `ssh-mldsa44-ed25519` is never replaced by an
+/// Ed25519-only one: the verifier would go on trusting the weaker signature.
+fn refuse_downgrade(did_key_id: &str, hybrid: bool) -> Result<()> {
+    if !hybrid && config::load_vta_credentials(did_key_id).is_ok_and(|c| c.mldsa_key_id.is_some()) {
+        anyhow::bail!(
+            "{did_key_id} already signs with ssh-mldsa44-ed25519, and this setup would replace \
+             it with Ed25519 alone. Run `did-git-sign uninstall` first if that is intended."
+        );
+    }
+    Ok(())
 }
 
 /// Store one more identity without making it the default.
@@ -125,6 +147,8 @@ pub fn add_identity(args: InstallArgs<'_>) -> Result<String> {
         did_key_id: args.did_key_id.clone(),
         user_name: None,
     };
+    let (mldsa_key_id, mldsa_public_key) = args.mldsa_key.unzip();
+    refuse_downgrade(&args.did_key_id, mldsa_key_id.is_some())?;
     let vta_creds = VtaCredentials {
         vta_url: args.vta_url,
         vta_did: args.vta_did,
@@ -132,10 +156,15 @@ pub fn add_identity(args: InstallArgs<'_>) -> Result<String> {
         private_key_multibase: args.credential_private_key_mb,
         key_id: args.vta_key_id,
         key_owner: args.vta_key_owner,
+        mldsa_key_id,
         mediator_did: args.mediator_did,
     };
     config::store_vta_credentials(&args.did_key_id, &vta_creds)?;
-    append_allowed_signer(&allowed_signers_entry(&cfg, args.verifying_key))?;
+    append_allowed_signer(&allowed_signers_entry(
+        &cfg,
+        args.verifying_key,
+        mldsa_public_key,
+    ))?;
     install_hooks()?;
     Ok(ssh_public_key_string(args.verifying_key))
 }
@@ -386,8 +415,17 @@ fn expected_hooks_dir(global: bool) -> Result<Option<PathBuf>> {
     Ok(Some(git_dir.join("did-git-sign-hooks")))
 }
 
-/// Generate an allowed_signers file entry for verification.
-pub fn allowed_signers_entry(cfg: &SigningConfig, public_key_bytes: &[u8; 32]) -> String {
+/// Generate an allowed_signers file entry for verification: `ssh-ed25519`,
+/// or `ssh-mldsa44-ed25519` when the profile also has an ML-DSA-44 key.
+pub fn allowed_signers_entry(
+    cfg: &SigningConfig,
+    public_key_bytes: &[u8; 32],
+    mldsa_public_key: Option<&[u8; 1312]>,
+) -> String {
+    if let Some(mldsa_public_key) = mldsa_public_key {
+        let key = vgi_core::hybrid_ssh_public_key_string(mldsa_public_key, public_key_bytes);
+        return format!("{} {key}", cfg.did_key_id);
+    }
     let pub_b64 = base64_encode_pubkey(public_key_bytes);
     format!("{} ssh-ed25519 {}", cfg.did_key_id, pub_b64)
 }
@@ -782,7 +820,7 @@ mod tests {
             user_name: None,
         };
         let key = [0u8; 32];
-        let entry = allowed_signers_entry(&cfg, &key);
+        let entry = allowed_signers_entry(&cfg, &key, None);
         assert!(entry.starts_with("did:webvh:abc:example.com#key-0 ssh-ed25519 "));
     }
 
@@ -806,7 +844,7 @@ mod tests {
             user_name: Some("Test User".to_string()),
         };
         let key = [0xFF; 32];
-        let entry = allowed_signers_entry(&cfg, &key);
+        let entry = allowed_signers_entry(&cfg, &key, None);
 
         // Entry should have format: <email> ssh-ed25519 <base64>
         let parts: Vec<&str> = entry.splitn(3, ' ').collect();
@@ -816,6 +854,38 @@ mod tests {
         // Third part is valid base64
         assert!(
             base64::Engine::decode(&base64::engine::general_purpose::STANDARD, parts[2],).is_ok()
+        );
+    }
+
+    /// A profile with both keys is listed under the hybrid key type, carrying
+    /// exactly those two keys; one with an Ed25519 key alone is listed as before.
+    #[test]
+    fn a_profile_with_an_mldsa_key_gets_a_hybrid_allowed_signers_entry() {
+        use ssh_key::public::KeyData;
+
+        let cfg = SigningConfig {
+            did_key_id: "did:webvh:test:host#key-0".to_string(),
+            user_name: None,
+        };
+        let keypair = ssh_key::private::MlDsa44Ed25519Keypair::from_seed(&[11u8; 64]).unwrap();
+        let ed25519 = keypair.public().ed25519().0;
+        let mldsa = keypair.public().mldsa().0;
+        let listed_key = |entry: &str| {
+            let (principal, key) = entry.split_once(' ').unwrap();
+            assert_eq!(principal, cfg.did_key_id);
+            ssh_key::PublicKey::from_openssh(key).unwrap()
+        };
+
+        let classical = listed_key(&allowed_signers_entry(&cfg, &ed25519, None));
+        assert_eq!(
+            classical.key_data(),
+            &KeyData::Ed25519(*keypair.public().ed25519())
+        );
+
+        let hybrid = listed_key(&allowed_signers_entry(&cfg, &ed25519, Some(&mldsa)));
+        assert_eq!(
+            hybrid.key_data(),
+            &KeyData::MlDsa44Ed25519(keypair.public().clone())
         );
     }
 

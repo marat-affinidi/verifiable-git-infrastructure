@@ -223,10 +223,24 @@ pub const TASK_KEYS_SIGN_SSHSIG: &str = "https://trusttasks.org/spec/keys/sign-s
 /// serving the task knows.
 pub const TASK_KEYS_SIGN_SSHSIG_0_2: &str = "https://trusttasks.org/spec/keys/sign-sshsig/0.2";
 
+/// `keys/sign-sshsig/0.3` — 0.2 plus the composite algorithms: the key signs
+/// its half of a hybrid SSH signature.
+pub const TASK_KEYS_SIGN_SSHSIG_0_3: &str = "https://trusttasks.org/spec/keys/sign-sshsig/0.3";
+
+/// The SSH signature a `keys/sign-sshsig` request asks a key to sign for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshsigAlgorithm {
+    /// `ssh-ed25519`: the key signs the SSHSIG signed data.
+    Ed25519,
+    /// `ssh-mldsa44-ed25519`: the key, of either kind, signs its half.
+    MlDsa44Ed25519,
+}
+
 /// What the VTA answered to a `keys/sign-sshsig` request.
 #[derive(Debug)]
 pub enum RemoteSignature {
-    /// The raw Ed25519 signature over the SSHSIG signed data.
+    /// The raw signature: Ed25519 over the SSHSIG signed data, or one half
+    /// of a hybrid.
     Signed(Vec<u8>),
     /// The VTA does not serve `keys/sign-sshsig` (it predates the task).
     Unsupported,
@@ -249,24 +263,12 @@ pub enum RemoteSignature {
 pub async fn sign_sshsig(
     client: &VtaClient,
     key: KeyRef<'_>,
+    algorithm: SshsigAlgorithm,
     message_hash: &[u8; 64],
 ) -> Result<RemoteSignature> {
     use base64::Engine;
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let mut payload = serde_json::json!({
-        "keyId": key.key_id,
-        "algorithm": "EdDSA",
-        "namespace": vgi_core::GIT_SSHSIG_NAMESPACE,
-        "hashAlgorithm": "sha512",
-        "messageHash": b64.encode(message_hash),
-    });
-    let task = match key.owner {
-        Some(owner) => {
-            payload["keyOwner"] = owner.into();
-            TASK_KEYS_SIGN_SSHSIG_0_2
-        }
-        None => TASK_KEYS_SIGN_SSHSIG,
-    };
+    let (task, payload) = sign_sshsig_request(key, algorithm, message_hash);
     let reply = client
         .dispatch_trust_task_document(task, payload, 30)
         .await
@@ -302,6 +304,35 @@ pub async fn sign_sshsig(
     Ok(RemoteSignature::Signed(signature))
 }
 
+/// The task and payload of a `keys/sign-sshsig` request.
+fn sign_sshsig_request(
+    key: KeyRef<'_>,
+    algorithm: SshsigAlgorithm,
+    message_hash: &[u8; 64],
+) -> (&'static str, serde_json::Value) {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let mut payload = serde_json::json!({
+        "keyId": key.key_id,
+        "algorithm": match algorithm {
+            SshsigAlgorithm::Ed25519 => "EdDSA",
+            SshsigAlgorithm::MlDsa44Ed25519 => "ML-DSA-44-Ed25519",
+        },
+        "namespace": vgi_core::GIT_SSHSIG_NAMESPACE,
+        "hashAlgorithm": "sha512",
+        "messageHash": b64.encode(message_hash),
+    });
+    if let Some(owner) = key.owner {
+        payload["keyOwner"] = owner.into();
+    }
+    let task = match (algorithm, key.owner) {
+        (SshsigAlgorithm::MlDsa44Ed25519, _) => TASK_KEYS_SIGN_SSHSIG_0_3,
+        (SshsigAlgorithm::Ed25519, Some(_)) => TASK_KEYS_SIGN_SSHSIG_0_2,
+        (SshsigAlgorithm::Ed25519, None) => TASK_KEYS_SIGN_SSHSIG,
+    };
+    (task, payload)
+}
+
 /// The public half of the signing key, from the VTA's `keys/show`. It goes
 /// into the SSHSIG blob, and the remote signature is checked against it before
 /// anything is written.
@@ -324,6 +355,19 @@ pub async fn signing_public_key(
         .with_context(|| format!("signing key {key_id} has an unreadable public key"))?;
     ed25519_dalek::VerifyingKey::from_bytes(&bytes)
         .with_context(|| format!("signing key {key_id} has an invalid Ed25519 public key"))
+}
+
+/// [`signing_public_key`] for the ML-DSA-44 key of a hybrid profile.
+pub async fn mldsa_public_key(client: &VtaClient, key: KeyRef<'_>) -> Result<Box<[u8; 1312]>> {
+    let key_id = key.key_id;
+    let record = client
+        .get_key(key)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to read signing key {key_id}: {e}"))?;
+    match vgi_core::PublishedKey::from_multibase(&record.public_key) {
+        Some(vgi_core::PublishedKey::MlDsa44(bytes)) => Ok(bytes),
+        _ => bail!("signing key {key_id} has no readable ML-DSA-44 public key"),
+    }
 }
 
 /// Fetch the Ed25519 signing key seed from VTA. Returns 32-byte seed.
@@ -378,6 +422,7 @@ mod tests {
             private_key_multibase: "z...".to_string(),
             key_id: "key-1".to_string(),
             key_owner: None,
+            mldsa_key_id: None,
             mediator_did: None,
         }
     }
@@ -418,6 +463,47 @@ mod tests {
         assert!(
             !err.contains("ClientIdentity"),
             "the init client lost its identity again: {err}"
+        );
+    }
+
+    /// A hybrid half goes out as 0.3 with the composite algorithm, owner or
+    /// not; an Ed25519-only request stays the 0.1 / 0.2 it was.
+    #[test]
+    fn a_hybrid_half_is_requested_as_0_3_and_ed25519_alone_is_unchanged() {
+        let request = |owner: Option<&'static str>, algorithm| {
+            sign_sshsig_request(KeyRef::with_owner("key-1", owner), algorithm, &[7u8; 64])
+        };
+        let owned = Some("did:key:z6MkAccount");
+        let payload = |algorithm: &str, owner: Option<&str>| {
+            let mut payload = serde_json::json!({
+                "keyId": "key-1",
+                "algorithm": algorithm,
+                "namespace": "git",
+                "hashAlgorithm": "sha512",
+                "messageHash": "BwcH".repeat(21) + "Bw",
+            });
+            if let Some(owner) = owner {
+                payload["keyOwner"] = owner.into();
+            }
+            payload
+        };
+
+        for owner in [None, owned] {
+            assert_eq!(
+                request(owner, SshsigAlgorithm::MlDsa44Ed25519),
+                (
+                    TASK_KEYS_SIGN_SSHSIG_0_3,
+                    payload("ML-DSA-44-Ed25519", owner)
+                )
+            );
+        }
+        assert_eq!(
+            request(None, SshsigAlgorithm::Ed25519),
+            (TASK_KEYS_SIGN_SSHSIG, payload("EdDSA", None))
+        );
+        assert_eq!(
+            request(owned, SshsigAlgorithm::Ed25519),
+            (TASK_KEYS_SIGN_SSHSIG_0_2, payload("EdDSA", owned))
         );
     }
 

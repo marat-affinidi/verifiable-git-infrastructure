@@ -48,6 +48,10 @@ pub struct VtaCredentials {
     /// URL). `#[serde(default)]` keeps entries written before it loadable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_owner: Option<String>,
+    /// VTA key ID for the ML-DSA-44 key signing alongside `key_id`, in the
+    /// same namespace. `None` signs with Ed25519 alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mldsa_key_id: Option<String>,
     /// DIDComm mediator DID advertised by the VTA. When set, `did-git-sign`
     /// authenticates by opening a DIDComm session against this mediator
     /// instead of running REST challenge-response — required for VTAs that
@@ -72,6 +76,7 @@ impl std::fmt::Debug for VtaCredentials {
             .field("private_key_multibase", &"<redacted>")
             .field("key_id", &self.key_id)
             .field("key_owner", &self.key_owner)
+            .field("mldsa_key_id", &self.mldsa_key_id)
             .field("mediator_did", &self.mediator_did)
             .finish()
     }
@@ -82,6 +87,16 @@ impl VtaCredentials {
     /// that is not the credential.
     pub fn key_ref(&self) -> vta_sdk::keys::KeyRef<'_> {
         vta_sdk::keys::KeyRef::with_owner(&self.key_id, self.key_owner.as_deref())
+    }
+
+    /// [`Self::key_ref`] for the ML-DSA-44 key; `None` for an Ed25519-only
+    /// profile.
+    pub fn mldsa_key_ref(&self) -> Option<vta_sdk::keys::KeyRef<'_>> {
+        let key_id = self.mldsa_key_id.as_deref()?;
+        Some(vta_sdk::keys::KeyRef::with_owner(
+            key_id,
+            self.key_owner.as_deref(),
+        ))
     }
 }
 
@@ -282,6 +297,7 @@ mod tests {
             private_key_multibase: "z1234".to_string(),
             key_id: "key-1".to_string(),
             key_owner: None,
+            mldsa_key_id: None,
             mediator_did: None,
         };
         let json = serde_json::to_string(&creds).unwrap();
@@ -317,6 +333,34 @@ mod tests {
         );
     }
 
+    /// A keyring entry written before the ML-DSA-44 key id existed still
+    /// loads, as an Ed25519-only profile; one with it names both keys.
+    #[test]
+    fn mldsa_key_id_is_optional_and_makes_the_profile_hybrid() {
+        let legacy = r#"{"vta_url":"","vta_did":"did:example:vta","credential_did":"did:key:z6Mk1",
+            "private_key_multibase":"z1","key_id":"ed-key","key_owner":"did:key:z6MkAccount"}"#;
+        let creds: VtaCredentials = serde_json::from_str(legacy).unwrap();
+        assert_eq!(creds.mldsa_key_ref(), None);
+
+        let hybrid = VtaCredentials {
+            mldsa_key_id: Some("mldsa-key".into()),
+            ..creds
+        };
+        let parsed: VtaCredentials =
+            serde_json::from_str(&serde_json::to_string(&hybrid).unwrap()).unwrap();
+        assert_eq!(
+            parsed.mldsa_key_ref(),
+            Some(vta_sdk::keys::KeyRef::owned_by(
+                "did:key:z6MkAccount",
+                "mldsa-key"
+            ))
+        );
+        assert_eq!(
+            parsed.key_ref(),
+            vta_sdk::keys::KeyRef::owned_by("did:key:z6MkAccount", "ed-key")
+        );
+    }
+
     #[test]
     fn test_vta_credentials_debug_redacts_private_key() {
         let creds = VtaCredentials {
@@ -326,6 +370,7 @@ mod tests {
             private_key_multibase: "MARKER_MUST_NOT_LEAK".to_string(),
             key_id: "key-1".to_string(),
             key_owner: None,
+            mldsa_key_id: None,
             mediator_did: Some("did:example:mediator".to_string()),
         };
         let debug = format!("{creds:?}");

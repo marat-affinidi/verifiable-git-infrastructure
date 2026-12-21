@@ -3,7 +3,8 @@ use ed25519_dalek::SigningKey;
 use std::io::Read;
 use std::path::Path;
 use vgi_core::{
-    GIT_SSHSIG_NAMESPACE, assemble_ssh_signature, create_ssh_signature, sshsig_message_hash,
+    GIT_SSHSIG_NAMESPACE, assemble_hybrid_ssh_signature, assemble_ssh_signature,
+    create_ssh_signature, sshsig_message_hash,
 };
 
 use crate::config::{self, SigningConfig};
@@ -96,16 +97,22 @@ pub fn resolve_signer_mode() -> Result<SignerMode> {
 }
 
 /// Sign `data` with the persona's key: by the VTA where `mode` allows it,
-/// otherwise by exporting the key for this one signature.
+/// otherwise by exporting the key for this one signature. With `mldsa_key`
+/// the signature is the hybrid, which only the VTA can make.
 pub async fn sign_with_vta(
     client: &vta_sdk::client::VtaClient,
     key: vta::KeyRef<'_>,
+    mldsa_key: Option<vta::KeyRef<'_>>,
     namespace: &str,
     data: &[u8],
     mode: SignerMode,
 ) -> Result<String> {
+    if let Some(mldsa_key) = mldsa_key {
+        return sign_hybrid_with_vta(client, key, mldsa_key, namespace, data, mode).await;
+    }
     if mode != SignerMode::Export {
-        match vta::sign_sshsig(client, key, &sshsig_message_hash(data)).await? {
+        let algorithm = vta::SshsigAlgorithm::Ed25519;
+        match vta::sign_sshsig(client, key, algorithm, &sshsig_message_hash(data)).await? {
             vta::RemoteSignature::Signed(raw) => {
                 let verifying_key = vta::signing_public_key(client, key).await?;
                 return assemble_ssh_signature(&verifying_key, namespace, data, &raw);
@@ -141,6 +148,55 @@ pub async fn sign_with_vta(
     let signing_key = SigningKey::from_bytes(seed.as_bytes());
     let verifying_key = signing_key.verifying_key();
     create_ssh_signature(&signing_key, &verifying_key, namespace, data)
+}
+
+/// [`sign_with_vta`] for a profile with an ML-DSA-44 key: the VTA signs both
+/// halves or nothing is signed. No export, no Ed25519-only signature.
+async fn sign_hybrid_with_vta(
+    client: &vta_sdk::client::VtaClient,
+    key: vta::KeyRef<'_>,
+    mldsa_key: vta::KeyRef<'_>,
+    namespace: &str,
+    data: &[u8],
+    mode: SignerMode,
+) -> Result<String> {
+    if mode == SignerMode::Export {
+        anyhow::bail!(
+            "did-git-sign: this profile signs with ssh-mldsa44-ed25519, which cannot be made \
+             from an exported key, and {SIGNER_GIT_CONFIG} is `export`. Set `git config \
+             {SIGNER_GIT_CONFIG} vta` so the VTA signs."
+        );
+    }
+    let message_hash = sshsig_message_hash(data);
+    let sign_half = async |half| {
+        let algorithm = vta::SshsigAlgorithm::MlDsa44Ed25519;
+        match vta::sign_sshsig(client, half, algorithm, &message_hash).await? {
+            vta::RemoteSignature::Signed(raw) => Ok(raw),
+            vta::RemoteSignature::Unsupported => anyhow::bail!(
+                "did-git-sign: this VTA does not serve keys/sign-sshsig/0.3, which this \
+                 profile's ssh-mldsa44-ed25519 signature needs. Upgrade the VTA; such a profile \
+                 is never signed for with Ed25519 alone or from an exported key."
+            ),
+            vta::RemoteSignature::NotPermitted(why) => anyhow::bail!(
+                "did-git-sign: the VTA will not sign with this credential ({why}), and this \
+                 profile's ssh-mldsa44-ed25519 signature cannot be made from an exported key. \
+                 Give the credential the sign-sshsig capability (`pnm acl update <credential \
+                 DID> --capabilities sign-sshsig`; `did-git-sign health` names the credential)."
+            ),
+        }
+    };
+    let mldsa_signature = sign_half(mldsa_key).await?;
+    let ed25519_signature = sign_half(key).await?;
+    let verifying_key = vta::signing_public_key(client, key).await?;
+    let mldsa_public_key = vta::mldsa_public_key(client, mldsa_key).await?;
+    assemble_hybrid_ssh_signature(
+        &mldsa_public_key,
+        &verifying_key,
+        namespace,
+        data,
+        &mldsa_signature,
+        &ed25519_signature,
+    )
 }
 
 /// Where the effective signing-key selection came from (for clear diagnostics).
@@ -376,7 +432,15 @@ pub async fn handle_sign(
     let mode = resolve_signer_mode()?;
 
     let (client, creds) = vta::authenticate(&cfg).await?;
-    let signature = sign_with_vta(&client, creds.key_ref(), namespace, &data, mode).await?;
+    let signature = sign_with_vta(
+        &client,
+        creds.key_ref(),
+        creds.mldsa_key_ref(),
+        namespace,
+        &data,
+        mode,
+    )
+    .await?;
 
     // Write the signature to <file>.sig, mirroring ssh-keygen -Y sign behaviour.
     // Git reads the signature back from that path after the signing program exits.
@@ -400,6 +464,27 @@ mod tests {
     use super::*;
 
     const SIGNER: &str = "did:webvh:QmSigner:example.com";
+
+    /// `export` is refused for a hybrid profile before anything is asked of
+    /// the VTA; an Ed25519-only one still goes on to the export.
+    #[tokio::test]
+    async fn export_mode_is_refused_only_for_a_hybrid_profile() {
+        // Unreachable and identity-less: the export itself fails before any I/O.
+        let client = vta_sdk::client::VtaClient::new("http://127.0.0.1:1");
+        let sign = |mldsa_key| {
+            let key = vta::KeyRef::own("ed-key");
+            sign_with_vta(&client, key, mldsa_key, "git", b"data", SignerMode::Export)
+        };
+
+        let hybrid = sign(Some(vta::KeyRef::own("mldsa-key"))).await.unwrap_err();
+        assert!(hybrid.to_string().contains("exported key"), "{hybrid}");
+
+        let classical = sign(None).await.unwrap_err();
+        assert!(
+            format!("{classical:#}").contains("ClientIdentity"),
+            "{classical:#}"
+        );
+    }
 
     #[test]
     fn input_up_to_the_bound_is_read_and_past_it_refused() {
